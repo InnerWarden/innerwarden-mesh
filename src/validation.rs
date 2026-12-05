@@ -2,7 +2,8 @@ use std::collections::{HashMap, VecDeque};
 
 use chrono::{DateTime, Duration, Utc};
 
-use crate::signal::ThreatSignal;
+use crate::hybrid::HybridPublicKey;
+use crate::signal::{SignatureError, ThreatSignal, SIG_ALG_HYBRID_V1};
 
 /// Validation errors for inbound signals.
 #[derive(Debug, PartialEq)]
@@ -14,10 +15,97 @@ pub enum ValidationError {
     InvalidSignature,
     RateLimited,
     Quarantined,
+    /// The message declares a signature scheme, envelope version or
+    /// algorithm other than the hybrid v1 one.
+    AlgorithmNotAccepted,
+    /// The Ed25519 half of the hybrid signature does not verify.
+    Ed25519HalfInvalid,
+    /// The ML-DSA-87 half of the hybrid signature does not verify.
+    MlDsa87HalfInvalid,
+    /// Only an Ed25519 signature, from a peer whose hybrid key this node has:
+    /// that peer signs with both, so a message with one is not taken.
+    ClassicalFromHybridPeer,
 }
 
-/// Validate a signal before processing.
+impl ValidationError {
+    /// A message from a configured peer whose hybrid signature fails in one
+    /// half, or that drops to Ed25519 alone: discarded and counted against
+    /// that peer as a contradicted signal.
+    pub fn counts_as_contradicted(&self) -> bool {
+        matches!(
+            self,
+            Self::Ed25519HalfInvalid | Self::MlDsa87HalfInvalid | Self::ClassicalFromHybridPeer
+        )
+    }
+}
+
+/// What this node holds to check a peer's signatures with.
+#[derive(Debug, Clone, Copy)]
+pub enum PeerKey<'a> {
+    /// The peer's hybrid key: both halves are required.
+    Hybrid(&'a HybridPublicKey),
+    /// Only the peer's Ed25519 node id: a node from before hybrid
+    /// signatures, or one whose hybrid key is not known yet. Its messages
+    /// are checked by Ed25519 and weigh at the minimum trust
+    /// (`PeerReputation::classical_only`).
+    ClassicalOnly,
+}
+
+/// How an accepted message was signed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignedWith {
+    /// Ed25519 and ML-DSA-87, both valid.
+    Hybrid,
+    /// Ed25519 alone, from a peer whose hybrid key this node does not have.
+    ClassicalOnly,
+}
+
+fn check_signature(
+    key: PeerKey<'_>,
+    sig_alg: &str,
+    hybrid: impl FnOnce(&HybridPublicKey) -> Result<(), SignatureError>,
+    classical: impl FnOnce() -> bool,
+) -> Result<SignedWith, ValidationError> {
+    match key {
+        PeerKey::Hybrid(k) => {
+            if sig_alg.is_empty() {
+                return Err(ValidationError::ClassicalFromHybridPeer);
+            }
+            hybrid(k).map_err(|e| match e {
+                SignatureError::AlgorithmNotAccepted => ValidationError::AlgorithmNotAccepted,
+                SignatureError::Ed25519HalfInvalid => ValidationError::Ed25519HalfInvalid,
+                SignatureError::MlDsa87HalfInvalid => ValidationError::MlDsa87HalfInvalid,
+                SignatureError::Invalid => ValidationError::InvalidSignature,
+            })?;
+            Ok(SignedWith::Hybrid)
+        }
+        PeerKey::ClassicalOnly => {
+            // Even unread, a declared scheme must be the one this node knows:
+            // a message never switches algorithm by naming another.
+            if !sig_alg.is_empty() && sig_alg != SIG_ALG_HYBRID_V1 {
+                return Err(ValidationError::AlgorithmNotAccepted);
+            }
+            if classical() {
+                Ok(SignedWith::ClassicalOnly)
+            } else {
+                Err(ValidationError::InvalidSignature)
+            }
+        }
+    }
+}
+
+/// Validate a signal from a peer whose hybrid key this node does not have:
+/// its Ed25519 signature alone. See [`validate_signal_from`].
 pub fn validate_signal(signal: &ThreatSignal) -> Result<(), ValidationError> {
+    validate_signal_from(signal, PeerKey::ClassicalOnly).map(|_| ())
+}
+
+/// Validate a signal before processing, against what this node holds for
+/// its sender (`key`), and say how it was signed.
+pub fn validate_signal_from(
+    signal: &ThreatSignal,
+    key: PeerKey<'_>,
+) -> Result<SignedWith, ValidationError> {
     // Reject private/reserved IPs
     if is_private_ip(&signal.ip) {
         return Err(ValidationError::PrivateIp);
@@ -39,12 +127,12 @@ pub fn validate_signal(signal: &ThreatSignal) -> Result<(), ValidationError> {
         return Err(ValidationError::TimestampTooOld);
     }
 
-    // Verify Ed25519 signature
-    if !signal.verify_signature() {
-        return Err(ValidationError::InvalidSignature);
-    }
-
-    Ok(())
+    check_signature(
+        key,
+        &signal.sig_alg,
+        |k| signal.verify_hybrid(k),
+        || signal.verify_signature(),
+    )
 }
 
 /// Validate an inbound suppression advisory (spec 062 Phase 6b).
@@ -58,6 +146,14 @@ pub fn validate_signal(signal: &ThreatSignal) -> Result<(), ValidationError> {
 pub fn validate_suppression(
     signal: &crate::signal::SuppressionSignal,
 ) -> Result<(), ValidationError> {
+    validate_suppression_from(signal, PeerKey::ClassicalOnly).map(|_| ())
+}
+
+/// [`validate_suppression`] against what this node holds for the sender.
+pub fn validate_suppression_from(
+    signal: &crate::signal::SuppressionSignal,
+    key: PeerKey<'_>,
+) -> Result<SignedWith, ValidationError> {
     if signal.detector.trim().is_empty() || signal.ip.parse::<std::net::IpAddr>().is_err() {
         return Err(ValidationError::PrivateIp); // reuse: "bad target shape"
     }
@@ -68,10 +164,12 @@ pub fn validate_suppression(
     if signal.timestamp < now - Duration::hours(1) {
         return Err(ValidationError::TimestampTooOld);
     }
-    if !signal.verify_signature() {
-        return Err(ValidationError::InvalidSignature);
-    }
-    Ok(())
+    check_signature(
+        key,
+        &signal.sig_alg,
+        |k| signal.verify_hybrid(k),
+        || signal.verify_signature(),
+    )
 }
 
 /// Returns true if the IP is private, loopback, link-local, or reserved.
@@ -254,6 +352,70 @@ mod tests {
             validate_signal(&signal),
             Err(ValidationError::InvalidSignature)
         );
+    }
+
+    /// Each half of a hybrid signal, tampered, is refused, and counts against
+    /// the peer; so does the same signal stripped to Ed25519 alone.
+    #[test]
+    fn a_hybrid_peers_signal_needs_both_halves_and_never_drops_to_ed25519() {
+        use base64::Engine;
+        let e = base64::engine::general_purpose::STANDARD;
+        let id = NodeIdentity::generate();
+        let key = PeerKey::Hybrid(&id.hybrid_public_key);
+        let good = ThreatSignal::new(&id, "1.2.3.4".into(), "port_scan".into(), 0.9, b"e", 60);
+        assert_eq!(validate_signal_from(&good, key), Ok(SignedWith::Hybrid));
+
+        let envelope_len = e.decode(&good.hybrid_signature).unwrap().len();
+        for (at, want) in [
+            (9usize, ValidationError::Ed25519HalfInvalid),
+            (envelope_len - 1, ValidationError::MlDsa87HalfInvalid),
+        ] {
+            let mut s = good.clone();
+            let mut b = e.decode(&s.hybrid_signature).unwrap();
+            b[at] ^= 0x40;
+            s.hybrid_signature = e.encode(b);
+            let got = validate_signal_from(&s, key).unwrap_err();
+            assert_eq!(got, want);
+            assert!(got.counts_as_contradicted());
+        }
+
+        // Stripped to the Ed25519 signature a node from before hybrid
+        // signatures sends: valid on its own, refused from this peer.
+        let mut classical = good.clone();
+        classical.sig_alg.clear();
+        classical.hybrid_signature.clear();
+        assert!(classical.verify_signature());
+        let got = validate_signal_from(&classical, key).unwrap_err();
+        assert_eq!(got, ValidationError::ClassicalFromHybridPeer);
+        assert!(got.counts_as_contradicted());
+        // The same message from a peer whose hybrid key is unknown is taken,
+        // as classical only.
+        assert_eq!(
+            validate_signal_from(&classical, PeerKey::ClassicalOnly),
+            Ok(SignedWith::ClassicalOnly)
+        );
+    }
+
+    /// The algorithm switch, at the validation a received signal goes
+    /// through: whatever key this node holds, a signal naming another scheme
+    /// is refused.
+    #[test]
+    fn a_signal_naming_another_scheme_is_refused_whatever_key_is_held() {
+        let id = NodeIdentity::generate();
+        for declared in ["ed25519", "ml-dsa-87/v2", "ed25519+ml-dsa-87/v2", "none"] {
+            let mut s = ThreatSignal::new(&id, "1.2.3.4".into(), "port_scan".into(), 0.9, b"e", 60);
+            s.sig_alg = declared.to_string();
+            for key in [
+                PeerKey::Hybrid(&id.hybrid_public_key),
+                PeerKey::ClassicalOnly,
+            ] {
+                assert_eq!(
+                    validate_signal_from(&s, key),
+                    Err(ValidationError::AlgorithmNotAccepted),
+                    "{declared:?} {key:?}"
+                );
+            }
+        }
     }
 
     #[test]

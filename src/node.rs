@@ -70,7 +70,11 @@ impl MeshNode {
     pub fn new(config: MeshConfig, data_dir: &Path) -> Result<Self> {
         let identity_path = data_dir.join("mesh-identity.key");
         let identity = Arc::new(NodeIdentity::load_or_create(&identity_path)?);
-        info!(node_id = %identity.node_id, "mesh: node identity loaded");
+        info!(
+            node_id = %identity.node_id,
+            hybrid_public_key = %identity.hybrid_public_key_b64(),
+            "mesh: node identity loaded (peers pin hybrid_public_key as this node's public_key)"
+        );
 
         // Load persisted state
         let state = persistence::load_state(data_dir)?;
@@ -94,21 +98,29 @@ impl MeshNode {
         // later entry never stands in, not even when the first is refused.
         let mut peers: Vec<PeerInfo> = Vec::new();
         let mut known_peers: HashSet<String> = HashSet::new();
+        let mut pq_keys = HashMap::new();
         let mut seen: HashSet<&str> = HashSet::new();
         for pe in &config.peers {
             if !seen.insert(pe.endpoint.as_str()) || !client.contacts(&pe.endpoint) {
                 continue;
             }
+            // `public_key`: the Ed25519 node id in hex (the hybrid key is then
+            // read from the peer's ping), or both keys in base64, pinned.
+            let mut node_id = String::new();
             let key = pe.public_key.trim();
             if !key.is_empty() {
-                if !NodeIdentity::is_node_id(key) {
-                    warn!(endpoint = %pe.endpoint, "mesh: peer refused, public_key is not an Ed25519 key in hex");
+                let Some((id, hybrid)) = NodeIdentity::parse_peer_key(key) else {
+                    warn!(endpoint = %pe.endpoint, "mesh: peer refused, public_key is neither an Ed25519 key in hex nor a hybrid key in base64");
                     continue;
+                };
+                if let Some(hybrid) = hybrid {
+                    pq_keys.insert(id.clone(), hybrid);
                 }
-                known_peers.insert(key.to_string());
+                known_peers.insert(id.clone());
+                node_id = id;
             }
             peers.push(PeerInfo {
-                node_id: key.to_string(),
+                node_id,
                 endpoint: pe.endpoint.clone(),
                 label: pe.label.clone(),
                 added_at: Utc::now(),
@@ -141,6 +153,7 @@ impl MeshNode {
             rate_limiter: Arc::new(Mutex::new(RateLimiter::new(config.max_signals_per_hour))),
             suppressions: Arc::new(Mutex::new(Vec::new())),
             known_peers: Arc::new(Mutex::new(known_peers)),
+            pq_keys: Arc::new(Mutex::new(pq_keys)),
             config: config.clone(),
         });
 
@@ -197,9 +210,28 @@ impl MeshNode {
                     resolved.push(peer.clone());
                 }
                 Some(resp) => {
+                    // The hybrid key the peer answered with, read over the
+                    // same checked certificate as its node id. A key pinned
+                    // in the config, or held already, is never replaced.
+                    let answered = resp
+                        .hybrid_public_key
+                        .as_deref()
+                        .and_then(NodeIdentity::parse_hybrid_public_key)
+                        .filter(|k| NodeIdentity::node_id_of(k) == resp.node_id);
+                    if let Some(key) = answered {
+                        if !self.server_state.pin_pq_key(key) {
+                            warn!(
+                                endpoint = %peer.endpoint,
+                                "mesh: peer answered with a hybrid key other than the one held; \
+                                 only the held key is accepted"
+                            );
+                        }
+                    }
+                    let classical_only = self.server_state.pq_key(&resp.node_id).is_none();
                     info!(
                         endpoint = %peer.endpoint,
                         peer_node_id = %NodeIdentity::short_id(&resp.node_id),
+                        signs = if classical_only { "ed25519 only (minimum trust until it upgrades)" } else { "ed25519 + ml-dsa-87" },
                         "mesh: peer discovered"
                     );
                     // Read over the peer's checked certificate: this id is
@@ -221,6 +253,7 @@ impl MeshNode {
                     let rep = reps
                         .entry(resp.node_id.clone())
                         .or_insert_with(|| PeerReputation::new(resp.node_id));
+                    rep.classical_only = classical_only;
                     if rep.signals_sent == 0 {
                         // Only set initial trust if no history yet
                         rep.trust_score = initial_trust;
@@ -483,7 +516,8 @@ impl MeshNode {
                     node_id: p.node_id.clone(),
                     endpoint: p.endpoint.clone(),
                     label: p.label.clone(),
-                    trust_score: rep.map(|r| r.trust_score).unwrap_or(0.1),
+                    trust_score: rep.map(|r| r.effective_trust()).unwrap_or(0.1),
+                    classical_only: self.server_state.pq_key(&p.node_id).is_none(),
                     signals_sent: rep.map(|r| r.signals_sent).unwrap_or(0),
                     signals_confirmed: rep.map(|r| r.signals_confirmed).unwrap_or(0),
                     quarantined: rep.map(|r| r.is_quarantined()).unwrap_or(false),
@@ -518,6 +552,8 @@ pub struct PeerSummary {
     pub signals_sent: u64,
     pub signals_confirmed: u64,
     pub quarantined: bool,
+    /// The peer signs with Ed25519 alone: minimum trust until it upgrades.
+    pub classical_only: bool,
 }
 
 #[cfg(test)]

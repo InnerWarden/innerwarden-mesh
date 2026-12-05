@@ -4,53 +4,116 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
 use rand_core::OsRng;
+use rand_core::RngCore;
 use sha2::{Digest, Sha256};
 
-/// Node identity — Ed25519 keypair for signing threat signals.
-/// Generated on first run, persisted to `mesh-identity.key`.
+use crate::hybrid::{HybridPublicKey, HybridSignature, HybridSigningKey};
+
+/// File name of the ML-DSA-87 seed, beside the Ed25519 one
+/// (`mesh-identity.key`) in the node's data directory.
+pub const ML_DSA_87_IDENTITY_FILE: &str = "mesh-identity-mldsa87.key";
+
+/// Node identity: an Ed25519 key and an ML-DSA-87 key, both signing every
+/// message this node sends (`hybrid`). The node id stays the Ed25519 public
+/// key in hex, so peers that pinned it keep it. Generated on first run,
+/// persisted as two 32-byte seeds (`mesh-identity.key` and
+/// [`ML_DSA_87_IDENTITY_FILE`]), each readable by its owner only.
 pub struct NodeIdentity {
     keypair: SigningKey,
+    hybrid: HybridSigningKey,
     pub public_key: VerifyingKey,
+    /// Both public keys, as peers pin them.
+    pub hybrid_public_key: HybridPublicKey,
     pub node_id: String, // hex-encoded public key (64 chars)
 }
 
 impl NodeIdentity {
     /// Generate a new random identity.
     pub fn generate() -> Self {
-        let keypair = SigningKey::generate(&mut OsRng);
+        let mut ed = [0u8; 32];
+        let mut ml = [0u8; 32];
+        OsRng.fill_bytes(&mut ed);
+        OsRng.fill_bytes(&mut ml);
+        Self::from_seeds(&ed, &ml)
+    }
+
+    /// The identity two seeds make: the Ed25519 secret key and the ML-DSA-87
+    /// seed. The same seeds always make the same node.
+    pub fn from_seeds(ed25519_seed: &[u8; 32], ml_dsa_87_seed: &[u8; 32]) -> Self {
+        let keypair = SigningKey::from_bytes(ed25519_seed);
         let public_key = keypair.verifying_key();
         let node_id = hex::encode(public_key.as_bytes());
+        let hybrid = HybridSigningKey::from_seeds(ed25519_seed, ml_dsa_87_seed);
+        let hybrid_public_key = hybrid.public_key();
         Self {
             keypair,
+            hybrid,
             public_key,
+            hybrid_public_key,
             node_id,
         }
     }
 
-    /// Load from seed file, or generate and save if absent.
+    /// Load from the seed files, or generate and save what is absent. A node
+    /// from before hybrid signatures has only `mesh-identity.key`: it keeps
+    /// its node id and gains an ML-DSA-87 seed beside it.
     pub fn load_or_create(path: &Path) -> Result<Self> {
-        if path.exists() {
-            let bytes = std::fs::read(path).context("reading mesh identity")?;
-            if bytes.len() != 32 {
-                anyhow::bail!("mesh identity file must be 32 bytes (Ed25519 seed)");
-            }
-            let seed: [u8; 32] = bytes.try_into().unwrap();
-            let keypair = SigningKey::from_bytes(&seed);
-            let public_key = keypair.verifying_key();
-            let node_id = hex::encode(public_key.as_bytes());
-            Ok(Self {
-                keypair,
-                public_key,
-                node_id,
-            })
-        } else {
-            let identity = Self::generate();
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).ok();
-            }
-            write_private(path, identity.keypair.as_bytes()).context("writing mesh identity")?;
-            Ok(identity)
+        let ml_path = path.with_file_name(ML_DSA_87_IDENTITY_FILE);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok();
         }
+        let ed = load_or_create_seed(path, "mesh identity (Ed25519 seed)")?;
+        let ml = load_or_create_seed(&ml_path, "mesh identity (ML-DSA-87 seed)")?;
+        Ok(Self::from_seeds(&ed, &ml))
+    }
+
+    /// Both public keys in base64 (the `"IWHK"` encoding): what a peer sets as
+    /// this node's `public_key` to pin both.
+    pub fn hybrid_public_key_b64(&self) -> String {
+        base64::engine::general_purpose::STANDARD.encode(self.hybrid_public_key.to_bytes())
+    }
+
+    /// Sign a canonical message with both keys. Returns the base64 envelope.
+    pub fn sign_hybrid(&self, message: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(self.hybrid.sign(message).to_bytes())
+    }
+
+    /// Verify a base64 hybrid envelope over `message` against `key`.
+    pub fn verify_hybrid(
+        key: &HybridPublicKey,
+        message: &[u8],
+        signature_b64: &str,
+    ) -> std::result::Result<(), crate::hybrid::Error> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(signature_b64)
+            .map_err(|_| crate::hybrid::Error::Malformed("base64"))?;
+        key.verify(message, &HybridSignature::from_bytes(&bytes)?)
+    }
+
+    /// PURE. Parse a peer's `public_key` setting: an Ed25519 key in hex (the
+    /// node id alone; the ML-DSA-87 key is then learned from the peer's
+    /// ping), or both keys in base64 (`hybrid_public_key_b64`). Returns the
+    /// node id, and the hybrid key when the setting holds it. None: neither.
+    pub fn parse_peer_key(text: &str) -> Option<(String, Option<HybridPublicKey>)> {
+        let text = text.trim();
+        if Self::is_node_id(text) {
+            return Some((text.to_string(), None));
+        }
+        let key = Self::parse_hybrid_public_key(text)?;
+        Some((hex::encode(&key.ed25519_bytes()), Some(key)))
+    }
+
+    /// PURE. Both public keys from their base64 `"IWHK"` encoding.
+    pub fn parse_hybrid_public_key(text: &str) -> Option<HybridPublicKey> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(text.trim())
+            .ok()?;
+        HybridPublicKey::from_bytes(&bytes).ok()
+    }
+
+    /// PURE. The node id (Ed25519 key in hex) a hybrid key belongs to.
+    pub fn node_id_of(key: &HybridPublicKey) -> String {
+        hex::encode(&key.ed25519_bytes())
     }
 
     /// PURE. The first 16 characters of a node id, for a log line. By
@@ -130,6 +193,19 @@ mod hex {
     }
 }
 
+/// Read a 32-byte seed, or make one and write it 0600 when the file is absent.
+fn load_or_create_seed(path: &Path, what: &str) -> Result<[u8; 32]> {
+    if path.exists() {
+        let bytes = std::fs::read(path).with_context(|| format!("reading {what}"))?;
+        return <[u8; 32]>::try_from(bytes)
+            .map_err(|_| anyhow::anyhow!("{what} file must be 32 bytes"));
+    }
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    write_private(path, &seed).with_context(|| format!("writing {what}"))?;
+    Ok(seed)
+}
+
 /// Create `path` with `bytes`, readable by its owner only (0600 from the
 /// start, never widened by the umask first), never over an existing file.
 /// The signing seed: whoever reads it signs signals as this node.
@@ -188,6 +264,59 @@ mod tests {
             NodeIdentity::load_or_create(&path).unwrap().node_id,
             made.node_id
         );
+    }
+
+    /// FAILS ON REVERT (no ML-DSA-87 seed): the node has no second key, so a
+    /// peer cannot require both halves from it.
+    #[cfg(unix)]
+    #[test]
+    fn the_ml_dsa_87_seed_is_kept_beside_the_ed25519_one_and_its_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mesh-identity.key");
+        // A node from before hybrid signatures: only the Ed25519 seed.
+        std::fs::write(&path, [5u8; 32]).unwrap();
+        let old_id = NodeIdentity::from_seeds(&[5u8; 32], &[0u8; 32]).node_id;
+        let made = NodeIdentity::load_or_create(&path).unwrap();
+        assert_eq!(made.node_id, old_id, "the node id survives the upgrade");
+        let ml = dir.path().join(ML_DSA_87_IDENTITY_FILE);
+        assert_eq!(std::fs::read(&ml).unwrap().len(), 32);
+        let mode = std::fs::metadata(&ml).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let again = NodeIdentity::load_or_create(&path).unwrap();
+        assert_eq!(again.hybrid_public_key, made.hybrid_public_key);
+        // The id a hybrid key names is the Ed25519 node id.
+        assert_eq!(
+            NodeIdentity::node_id_of(&made.hybrid_public_key),
+            made.node_id
+        );
+    }
+
+    #[test]
+    fn a_peer_key_is_a_node_id_or_both_keys_and_nothing_else() {
+        let id = NodeIdentity::generate();
+        assert_eq!(
+            NodeIdentity::parse_peer_key(&id.node_id),
+            Some((id.node_id.clone(), None))
+        );
+        let (node, key) = NodeIdentity::parse_peer_key(&id.hybrid_public_key_b64()).unwrap();
+        assert_eq!(node, id.node_id);
+        assert_eq!(key.as_ref(), Some(&id.hybrid_public_key));
+        assert!(NodeIdentity::parse_peer_key("").is_none());
+        assert!(NodeIdentity::parse_peer_key("SVdISw==").is_none());
+    }
+
+    #[test]
+    fn a_hybrid_signature_verifies_and_each_half_is_required() {
+        let id = NodeIdentity::generate();
+        let sig = id.sign_hybrid(b"m");
+        assert_eq!(
+            NodeIdentity::verify_hybrid(&id.hybrid_public_key, b"m", &sig),
+            Ok(())
+        );
+        let other = NodeIdentity::generate();
+        assert!(NodeIdentity::verify_hybrid(&other.hybrid_public_key, b"m", &sig).is_err());
+        assert!(NodeIdentity::verify_hybrid(&id.hybrid_public_key, b"m", "!!").is_err());
     }
 
     #[test]
