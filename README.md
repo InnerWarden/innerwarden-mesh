@@ -10,7 +10,7 @@ Collaborative defense network for [Inner Warden](https://github.com/InnerWarden/
 
 ```
 Node A detects SSH brute-force from 185.220.1.7
-  → signs threat signal with Ed25519
+  → signs threat signal with Ed25519 and ML-DSA-87 (both required)
   → broadcasts to all peers
 
 Node B receives signal
@@ -54,7 +54,15 @@ A malicious peer cannot build trust cheaply. Three confirmed signals to offset o
   is not a configured peer's `public_key` (or the id that peer answered its
   ping with, over its checked certificate) is refused before anything is
   recorded about it
-- **Ed25519 signatures** on every signal — tamper-proof, peer-authenticated
+- **Hybrid signatures** on every signal and advisory: Ed25519 and ML-DSA-87
+  (FIPS 204), both required, under the mesh's own domain (`iw-mesh-v1`), with
+  the scheme named in the message (`sig_alg`); a message naming any other
+  scheme or version is refused. A peer whose hybrid key is held (its
+  `public_key` set to both keys, or read from its ping) must sign with both: a
+  half that fails, or a message with Ed25519 alone, is discarded and counted as
+  a contradicted signal. A peer that signs with Ed25519 alone (an older node)
+  is taken at the minimum trust until it upgrades: its weight never rises and
+  nothing it sends blocks an address on its own
 - **RFC1918 rejection** — private IPs never accepted as threats
 - **Rate limiter + circuit breaker** — flood protection per peer
 - **Staging pool** — no blind execution, all blocks have TTL
@@ -74,7 +82,8 @@ sudo systemctl restart innerwarden-agent
 ```
 innerwarden-mesh/
   src/
-    crypto.rs      — Ed25519 keypair, sign, verify
+    crypto.rs      : node identity (Ed25519 + ML-DSA-87 seeds), sign, verify
+    hybrid.rs      : the hybrid signature format (Ed25519 + ML-DSA-87)
     signal.rs      — ThreatSignal struct + canonical signing
     peer.rs        — PeerReputation with tit-for-tat trust
     validation.rs  — RFC1918 filter, rate limiter, circuit breaker

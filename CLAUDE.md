@@ -9,13 +9,13 @@ Used as a dependency by the agent (`crates/agent/Cargo.toml`). Also has a standa
 ## How it works
 
 1. Node A detects attack from IP X (via sensor/detector)
-2. Agent broadcasts `ThreatSignal` (Ed25519 signed) to all peers
+2. Agent broadcasts `ThreatSignal` (hybrid signed: Ed25519 and ML-DSA-87, both required) to all peers
 3. Peers validate signature, check trust score, stage the signal
 4. If trust × confidence >= threshold → block IP with TTL
 5. If local sensor confirms the IP is bad → trust increases (+0.05)
 6. If signal expires unconfirmed → trust decreases (-0.15, 3:1 asymmetry)
 
-## Source (10 modules)
+## Source (11 modules)
 
 | File | Purpose |
 |------|---------|
@@ -24,7 +24,8 @@ Used as a dependency by the agent (`crates/agent/Cargo.toml`). Also has a standa
 | staging.rs | StagingPool: score thresholds, TTL, auto-reversal |
 | validation.rs | RFC1918 rejection, rate limiter, quarantine |
 | peer.rs | PeerReputation: tit-for-tat trust evolution |
-| crypto.rs | Ed25519 keypair (NodeIdentity), sign/verify |
+| crypto.rs | NodeIdentity: Ed25519 + ML-DSA-87 seeds (`mesh-identity.key`, `mesh-identity-mldsa87.key`), sign/verify |
+| hybrid.rs | The InnerWarden hybrid signature format (same bytes as the agent's `common::hybrid_sig`), domain `iw-mesh-v1` |
 | signal.rs | ThreatSignal struct + canonical serialization |
 | config.rs | MeshConfig TOML deserialization |
 | persistence.rs | mesh-state.json + mesh-signals-YYYY-MM-DD.jsonl |
@@ -62,7 +63,8 @@ auto_broadcast = true
 
 [[mesh.peers]]
 endpoint = "https://peer1:8790"
-public_key = ""            # empty: learned from the peer's ping over its checked certificate
+public_key = ""            # empty: node id and hybrid key learned from the peer's ping over its checked certificate;
+                           # or the Ed25519 node id in hex; or both keys in base64 (logged at the peer's start), pinned
 tls_cert_sha256 = "AB:CD:..." # or tls_ca = "/path/ca.pem"; neither = peer refused
 label = "prod-eu"
 ```
@@ -73,6 +75,18 @@ listener serves TLS (`tls_cert`/`tls_key` in `[mesh]`, or the generated
 server takes signals only from configured node ids (`known_peers`).
 
 Agent wrapper: `crates/agent/src/mesh.rs` (delegates to MeshNode).
+
+## Hybrid signatures
+
+Every signal and advisory carries `sig_alg = "ed25519+ml-dsa-87/v1"` and a
+`hybrid_signature` (both halves over the canonical bytes), plus the old
+Ed25519 `signature` so a node from before hybrid signatures still reads it.
+A peer whose hybrid key is held must sign with both; a failed half or a
+message with Ed25519 alone is discarded and counted as contradicted
+(`ValidationError::counts_as_contradicted`). A peer known only by its node id
+is `classical_only`: weight capped at `MIN_TRUST`, no boost on confirm, under
+the advisory floor. Any other `sig_alg` or envelope version is refused. The
+agent's tests check this format against its own `hybrid_sig` both ways.
 
 ## Known issues (2026-03-27)
 

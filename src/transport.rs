@@ -13,10 +13,11 @@ use chrono::{DateTime, Utc};
 
 use crate::config::{MeshConfig, PeerEntry};
 use crate::crypto::NodeIdentity;
+use crate::hybrid::HybridPublicKey;
 use crate::peer::{PeerInfo, PeerReputation};
 use crate::signal::{SuppressionSignal, ThreatSignal};
 use crate::staging::{StagedAction, StagingPool};
-use crate::validation::{self, RateLimiter};
+use crate::validation::{self, PeerKey, RateLimiter, SignedWith, ValidationError};
 
 /// Minimum sender trust before a suppression advisory is even recorded (spec
 /// 062 Phase 6b). Suppression fails dangerous, so the bar is the mesh's
@@ -60,6 +61,13 @@ pub struct MeshServerState {
     /// any other id is refused before anything is recorded about it, so a
     /// stranger never gets a reputation, a rate-limit slot or a staged block.
     pub known_peers: Arc<Mutex<HashSet<String>>>,
+    /// The hybrid key (Ed25519 and ML-DSA-87) of each peer that has one: from
+    /// its configured `public_key`, or from its ping over a checked
+    /// certificate. A peer here must sign with both halves; a peer known only
+    /// by its node id signs with Ed25519 alone and weighs at the minimum
+    /// trust. Once a peer's hybrid key is here it is never replaced or
+    /// removed while the node runs.
+    pub pq_keys: Arc<Mutex<HashMap<String, HybridPublicKey>>>,
     pub config: MeshConfig,
 }
 
@@ -69,6 +77,64 @@ impl MeshServerState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains(node_id)
+    }
+
+    /// The hybrid key held for `node_id`, if any.
+    pub fn pq_key(&self, node_id: &str) -> Option<HybridPublicKey> {
+        self.pq_keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(node_id)
+            .cloned()
+    }
+
+    /// Hold `key` as the hybrid key of the peer it names. A peer that already
+    /// has one keeps it: returns whether `key` is the one held.
+    pub fn pin_pq_key(&self, key: HybridPublicKey) -> bool {
+        let node_id = NodeIdentity::node_id_of(&key);
+        let mut keys = self
+            .pq_keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        keys.entry(node_id).or_insert_with(|| key.clone()) == &key
+    }
+
+    /// A configured peer's message failed one half of its hybrid signature,
+    /// or dropped to Ed25519 alone: count it as a contradicted signal.
+    fn count_contradicted(&self, node_id: &str, why: &ValidationError) {
+        let mut reps = self
+            .reputations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rep = reps
+            .entry(node_id.to_string())
+            .or_insert_with(|| PeerReputation::new(node_id.to_string()));
+        rep.contradict_signal();
+        warn!(
+            peer = %NodeIdentity::short_id(node_id),
+            reason = ?why,
+            trust = rep.trust_score,
+            "mesh: message discarded, its signature failed; counted as contradicted"
+        );
+    }
+
+    /// Validate `check` against the key held for `node_id`; a failure that
+    /// counts against the peer is counted here.
+    fn check_signed(
+        &self,
+        node_id: &str,
+        check: impl FnOnce(PeerKey<'_>) -> Result<SignedWith, ValidationError>,
+    ) -> Result<SignedWith, ValidationError> {
+        let held = self.pq_key(node_id);
+        let key = match &held {
+            Some(k) => PeerKey::Hybrid(k),
+            None => PeerKey::ClassicalOnly,
+        };
+        check(key).inspect_err(|e| {
+            if e.counts_as_contradicted() {
+                self.count_contradicted(node_id, e);
+            }
+        })
     }
 }
 
@@ -102,6 +168,10 @@ struct SignalResponse {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct PingResponse {
     pub node_id: String,
+    /// Both public keys (base64 `"IWHK"` encoding). Absent from a node from
+    /// before hybrid signatures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_public_key: Option<String>,
     pub version: String,
     pub uptime_secs: u64,
     pub staged_count: usize,
@@ -249,16 +319,21 @@ async fn handle_signal(
     }
 
     // Validate signal
-    if let Err(e) = validation::validate_signal(&signal) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(SignalResponse {
-                accepted: false,
-                action: "rejected".to_string(),
-                error: Some(format!("{e:?}")),
-            }),
-        );
-    }
+    let signed_with = match state.check_signed(&signal.node_id, |k| {
+        validation::validate_signal_from(&signal, k)
+    }) {
+        Ok(w) => w,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(SignalResponse {
+                    accepted: false,
+                    action: "rejected".to_string(),
+                    error: Some(format!("{e:?}")),
+                }),
+            );
+        }
+    };
 
     // Rate limit check
     {
@@ -291,6 +366,7 @@ async fn handle_signal(
         let rep = reps
             .entry(signal.node_id.clone())
             .or_insert_with(|| PeerReputation::new(signal.node_id.clone()));
+        rep.classical_only = signed_with == SignedWith::ClassicalOnly;
         rep.record_signal();
         rep.clone()
     };
@@ -353,16 +429,21 @@ async fn handle_suppression(
     if !state.knows(&signal.node_id) {
         return refuse_unknown_peer(&signal.node_id);
     }
-    if let Err(e) = validation::validate_suppression(&signal) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(SignalResponse {
-                accepted: false,
-                action: "rejected".to_string(),
-                error: Some(format!("{e:?}")),
-            }),
-        );
-    }
+    let signed_with = match state.check_signed(&signal.node_id, |k| {
+        validation::validate_suppression_from(&signal, k)
+    }) {
+        Ok(w) => w,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(SignalResponse {
+                    accepted: false,
+                    action: "rejected".to_string(),
+                    error: Some(format!("{e:?}")),
+                }),
+            );
+        }
+    };
 
     // Rate limit (shares the per-peer window with threat signals).
     {
@@ -389,6 +470,7 @@ async fn handle_suppression(
         let rep = reps
             .entry(signal.node_id.clone())
             .or_insert_with(|| PeerReputation::new(signal.node_id.clone()));
+        rep.classical_only = signed_with == SignedWith::ClassicalOnly;
         rep.record_signal();
         rep.clone()
     };
@@ -406,7 +488,8 @@ async fn handle_suppression(
 
     // Trust gate: suppression fails dangerous, so only high-trust peers are
     // even recorded. A low-trust peer's advisory is dropped, NOT staged.
-    if reputation.trust_score < MIN_ADVISORY_TRUST {
+    // A peer that signs with Ed25519 alone carries the minimum trust here.
+    if reputation.effective_trust() < MIN_ADVISORY_TRUST {
         info!(
             peer = %signal.node_id,
             shape = %signal.shape(),
@@ -432,7 +515,7 @@ async fn handle_suppression(
             detector: signal.detector.clone(),
             ip: signal.ip.clone(),
             dismissals: signal.dismissals,
-            peer_trust: reputation.trust_score,
+            peer_trust: reputation.effective_trust(),
             received_at: now,
             expires_at: now + Duration::seconds(ttl as i64),
         });
@@ -461,6 +544,7 @@ async fn handle_ping(State(state): State<Arc<MeshServerState>>) -> Json<PingResp
     let staged_count = state.staging.lock().unwrap().len();
     Json(PingResponse {
         node_id: state.identity.node_id.clone(),
+        hybrid_public_key: Some(state.identity.hybrid_public_key_b64()),
         version: env!("CARGO_PKG_VERSION").to_string(),
         uptime_secs: 0, // TODO: track actual uptime
         staged_count,
@@ -596,6 +680,7 @@ mod tests {
             rate_limiter: Arc::new(Mutex::new(RateLimiter::new(50))),
             suppressions: Arc::new(Mutex::new(Vec::new())),
             known_peers: Arc::new(Mutex::new(known.iter().map(|id| id.to_string()).collect())),
+            pq_keys: Arc::new(Mutex::new(HashMap::new())),
             config: MeshConfig::default(),
         })
     }
@@ -1164,6 +1249,9 @@ mod tests {
     async fn suppression_accepted_from_high_trust_peer() {
         let sender = NodeIdentity::generate();
         let state = test_server_state(&[&sender.node_id]);
+        // The sender's hybrid key, as its configured public_key or its ping
+        // gives it: a peer known by its node id alone weighs the minimum.
+        assert!(state.pin_pq_key(sender.hybrid_public_key.clone()));
         high_trust_peer(&state, &sender.node_id);
         let (addr, sha) = tls_server(state.clone()).await;
 
@@ -1218,6 +1306,9 @@ mod tests {
         // would reject link-local; validate_suppression must NOT.
         let sender = NodeIdentity::generate();
         let state = test_server_state(&[&sender.node_id]);
+        // The sender's hybrid key, as its configured public_key or its ping
+        // gives it: a peer known by its node id alone weighs the minimum.
+        assert!(state.pin_pq_key(sender.hybrid_public_key.clone()));
         high_trust_peer(&state, &sender.node_id);
         let (addr, sha) = tls_server(state.clone()).await;
 
@@ -1268,6 +1359,10 @@ mod tests {
         let state_b = test_server_state(&[&id_a.node_id]);
         let (addr_b, sha_b) = tls_server(state_b.clone()).await;
 
+        // Node B holds Node A's hybrid key, as A's configured public_key or
+        // ping gives it: a peer known by its node id alone weighs the minimum.
+        assert!(state_b.pin_pq_key(id_a.hybrid_public_key.clone()));
+
         // Give Node B high trust for Node A's identity
         {
             let mut reps = state_b.reputations.lock().unwrap();
@@ -1292,5 +1387,221 @@ mod tests {
         // Verify Node B staged the signal (trust 0.9 * confidence 0.95 = 0.855 → blocked full)
         let staging = state_b.staging.lock().unwrap();
         assert!(staging.is_blocked("5.6.7.8"));
+    }
+
+    // --- Hybrid signatures ---
+
+    async fn post_json(
+        addr: SocketAddr,
+        path: &str,
+        body: &impl serde::Serialize,
+    ) -> (StatusCode, serde_json::Value) {
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}{path}"))
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        (status, resp.json().await.unwrap_or(serde_json::Value::Null))
+    }
+
+    fn flip(b64: &str, at: impl Fn(usize) -> usize) -> String {
+        use base64::Engine;
+        let e = base64::engine::general_purpose::STANDARD;
+        let mut bytes = e.decode(b64).unwrap();
+        let i = at(bytes.len());
+        bytes[i] ^= 0x40;
+        e.encode(bytes)
+    }
+
+    /// FORCED: a signal from a hybrid peer with the Ed25519 half tampered, the
+    /// same with the ML-DSA-87 half, and the same stripped to Ed25519 alone:
+    /// each is discarded (nothing staged) and counted as contradicted.
+    #[tokio::test]
+    async fn a_signal_with_a_tampered_half_is_discarded_and_counted_as_contradicted() {
+        let sender = NodeIdentity::generate();
+        let state = test_server_state(&[&sender.node_id]);
+        assert!(state.pin_pq_key(sender.hybrid_public_key.clone()));
+        high_trust_peer(&state, &sender.node_id);
+        let (addr, _h) = start_server(state.clone(), "127.0.0.1:0", None)
+            .await
+            .unwrap();
+
+        let fresh = || signal_from(&sender, "9.9.9.9");
+        let mut ed = fresh();
+        ed.hybrid_signature = flip(&ed.hybrid_signature, |_| 9);
+        let mut ml = fresh();
+        ml.hybrid_signature = flip(&ml.hybrid_signature, |n| n - 1);
+        let mut stripped = fresh();
+        stripped.sig_alg.clear();
+        stripped.hybrid_signature.clear();
+        let cases = [
+            (ed, "Ed25519HalfInvalid"),
+            (ml, "MlDsa87HalfInvalid"),
+            (stripped, "ClassicalFromHybridPeer"),
+        ];
+        let mut discarded = 0;
+        for (n, (signal, why)) in cases.iter().enumerate() {
+            let (status, body) = post_json(addr, "/mesh/signal", signal).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{why}");
+            assert_eq!(body["error"], *why);
+            let reps = state.reputations.lock().unwrap();
+            assert_eq!(
+                reps[&sender.node_id].signals_contradicted,
+                n as u64 + 1,
+                "{why}"
+            );
+            discarded += 1;
+        }
+        assert_eq!(discarded, 3);
+        assert!(state.staging.lock().unwrap().is_empty(), "nothing staged");
+        let trust = state.reputations.lock().unwrap()[&sender.node_id].trust_score;
+        assert!((trust - (0.9 - 3.0 * 0.15)).abs() < 1e-4, "{trust}");
+
+        // The same advisory tampered in a half: discarded, counted.
+        let mut adv = SuppressionSignal::new(&sender, "web_scan".into(), "8.8.8.8".into(), 3, 3600);
+        adv.hybrid_signature = flip(&adv.hybrid_signature, |n| n - 1);
+        let (status, _) = post_json(addr, "/mesh/suppression", &adv).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(state.suppressions.lock().unwrap().is_empty());
+        assert_eq!(
+            state.reputations.lock().unwrap()[&sender.node_id].signals_contradicted,
+            4
+        );
+
+        // The untouched signal is taken.
+        let (status, _) = post_json(addr, "/mesh/signal", &fresh()).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// FORCED, the algorithm switch: a signal or advisory that declares
+    /// another scheme is refused, from a hybrid peer and from a peer known
+    /// by its node id alone.
+    #[tokio::test]
+    async fn a_message_declaring_another_algorithm_is_refused() {
+        let hybrid = NodeIdentity::generate();
+        let classical = NodeIdentity::generate();
+        let state = test_server_state(&[&hybrid.node_id, &classical.node_id]);
+        assert!(state.pin_pq_key(hybrid.hybrid_public_key.clone()));
+        let (addr, _h) = start_server(state.clone(), "127.0.0.1:0", None)
+            .await
+            .unwrap();
+        for sender in [&hybrid, &classical] {
+            for declared in ["ed25519", "ml-dsa-87/v2", "ed25519+ml-dsa-87/v2"] {
+                let mut s = signal_from(sender, "9.9.9.9");
+                s.sig_alg = declared.to_string();
+                let (status, body) = post_json(addr, "/mesh/signal", &s).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{declared}");
+                assert_eq!(body["error"], "AlgorithmNotAccepted");
+                let mut a =
+                    SuppressionSignal::new(sender, "web_scan".into(), "8.8.8.8".into(), 3, 3600);
+                a.sig_alg = declared.to_string();
+                let (status, body) = post_json(addr, "/mesh/suppression", &a).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{declared}");
+                assert_eq!(body["error"], "AlgorithmNotAccepted");
+            }
+        }
+        assert!(state.staging.lock().unwrap().is_empty());
+    }
+
+    /// The JSON a node from before hybrid signatures sends: the fields of
+    /// that version, no `sig_alg`, no `hybrid_signature`.
+    fn old_node_json(sender: &NodeIdentity, ip: &str, confidence: f32) -> serde_json::Value {
+        let s = ThreatSignal::new(
+            sender,
+            ip.into(),
+            "c2_callback".into(),
+            confidence,
+            b"e",
+            3600,
+        );
+        serde_json::json!({
+            "node_id": s.node_id,
+            "ip": s.ip,
+            "detector": s.detector,
+            "confidence": s.confidence,
+            "evidence_hash": s.evidence_hash,
+            "ttl_secs": s.ttl_secs,
+            "timestamp": s.timestamp,
+            "signature": s.signature,
+        })
+    }
+
+    /// FORCED: a peer from before hybrid signatures is taken, at the minimum
+    /// weight. Even with a high stored trust and its signals confirmed, what
+    /// it sends alone never blocks, its trust never rises, and its advisories
+    /// are under the advisory floor.
+    #[tokio::test]
+    async fn an_ed25519_only_peer_stays_at_the_minimum_weight() {
+        let old = NodeIdentity::generate();
+        let state = test_server_state(&[&old.node_id]);
+        high_trust_peer(&state, &old.node_id);
+        let (addr, _h) = start_server(state.clone(), "127.0.0.1:0", None)
+            .await
+            .unwrap();
+
+        for (n, ip) in ["5.6.7.8", "5.6.7.9", "5.6.7.10"].iter().enumerate() {
+            let (status, body) =
+                post_json(addr, "/mesh/signal", &old_node_json(&old, ip, 1.0)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["action"], "discarded", "signal {n}");
+        }
+        assert!(state.staging.lock().unwrap().active_blocks().is_empty());
+        {
+            let mut reps = state.reputations.lock().unwrap();
+            let rep = reps.get_mut(&old.node_id).unwrap();
+            assert!(rep.classical_only);
+            assert!((rep.effective_trust() - crate::peer::MIN_TRUST).abs() < 1e-6);
+            let before = rep.trust_score;
+            for _ in 0..10 {
+                rep.confirm_signal();
+            }
+            assert_eq!(
+                rep.trust_score, before,
+                "a classical signal never raises the weight"
+            );
+        }
+        let mut adv = SuppressionSignal::new(&old, "web_scan".into(), "8.8.8.8".into(), 3, 3600);
+        adv.sig_alg.clear();
+        adv.hybrid_signature.clear();
+        let (status, body) = post_json(addr, "/mesh/suppression", &adv).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["action"], "low_trust_ignored");
+
+        // Once it upgrades (its hybrid key held, both halves signed), its own
+        // trust counts again.
+        assert!(state.pin_pq_key(old.hybrid_public_key.clone()));
+        let (status, body) = post_json(addr, "/mesh/signal", &signal_from(&old, "5.6.7.11")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["action"], "blocked_full");
+        assert!(!state.reputations.lock().unwrap()[&old.node_id].classical_only);
+    }
+
+    #[tokio::test]
+    async fn a_held_hybrid_key_is_never_replaced() {
+        let a = NodeIdentity::generate();
+        let state = test_server_state(&[&a.node_id]);
+        assert!(state.pin_pq_key(a.hybrid_public_key.clone()));
+        // Another ML-DSA-87 key under the same Ed25519 node id.
+        let ed_seed = [3u8; 32];
+        let first = NodeIdentity::from_seeds(&ed_seed, &[1u8; 32]);
+        let second = NodeIdentity::from_seeds(&ed_seed, &[2u8; 32]);
+        assert!(state.pin_pq_key(first.hybrid_public_key.clone()));
+        assert!(!state.pin_pq_key(second.hybrid_public_key.clone()));
+        assert_eq!(
+            state.pq_key(&first.node_id),
+            Some(first.hybrid_public_key.clone())
+        );
+    }
+
+    #[tokio::test]
+    async fn the_ping_answers_with_both_public_keys() {
+        let state = test_server_state(&[]);
+        let want = state.identity.hybrid_public_key_b64();
+        let (addr, sha) = tls_server(state).await;
+        let (client, peer) = client_for(peer_entry(addr, Some(sha), None));
+        let resp = client.ping(&peer).await.unwrap();
+        assert_eq!(resp.hybrid_public_key.as_deref(), Some(want.as_str()));
     }
 }

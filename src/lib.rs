@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod crypto;
+pub mod hybrid;
 pub mod node;
 pub mod peer;
 pub mod persistence;
