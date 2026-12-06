@@ -2,6 +2,61 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{sha256_hex, NodeIdentity};
+use crate::hybrid::HybridPublicKey;
+
+/// The one signature scheme a hybrid mesh message may declare in `sig_alg`:
+/// the InnerWarden hybrid envelope v1, Ed25519 and ML-DSA-87, both required.
+/// A message that declares anything else is refused, never read as some
+/// weaker scheme. A message with no `sig_alg` at all comes from a node from
+/// before hybrid signatures and carries only the Ed25519 `signature`.
+pub const SIG_ALG_HYBRID_V1: &str = "ed25519+ml-dsa-87/v1";
+
+/// Why a message's signature was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureError {
+    /// `sig_alg` names a scheme other than [`SIG_ALG_HYBRID_V1`], or the
+    /// envelope names another version or other algorithms.
+    AlgorithmNotAccepted,
+    /// The Ed25519 half of the hybrid signature does not verify.
+    Ed25519HalfInvalid,
+    /// The ML-DSA-87 half of the hybrid signature does not verify.
+    MlDsa87HalfInvalid,
+    /// No hybrid signature, or one that is not a well-formed envelope, or the
+    /// key it was checked against is not this message's node id.
+    Invalid,
+}
+
+/// Check the hybrid signature of a message from `node_id` against `key`,
+/// the hybrid key this node has for that peer.
+fn verify_hybrid_fields(
+    node_id: &str,
+    sig_alg: &str,
+    hybrid_signature: &str,
+    canonical: &[u8],
+    key: &HybridPublicKey,
+) -> Result<(), SignatureError> {
+    if sig_alg != SIG_ALG_HYBRID_V1 {
+        return Err(SignatureError::AlgorithmNotAccepted);
+    }
+    if NodeIdentity::node_id_of(key) != node_id {
+        return Err(SignatureError::Invalid);
+    }
+    use crate::hybrid::Error;
+    match NodeIdentity::verify_hybrid(key, canonical, hybrid_signature) {
+        Ok(()) => Ok(()),
+        Err(Error::Ed25519Invalid) => Err(SignatureError::Ed25519HalfInvalid),
+        Err(Error::MlDsa87Invalid) => Err(SignatureError::MlDsa87HalfInvalid),
+        Err(Error::VersionNotAccepted(_)) => Err(SignatureError::AlgorithmNotAccepted),
+        Err(Error::Malformed(why))
+            if why.contains("version")
+                || why.contains("algorithm")
+                || why.contains("half count") =>
+        {
+            Err(SignatureError::AlgorithmNotAccepted)
+        }
+        Err(Error::Malformed(_)) => Err(SignatureError::Invalid),
+    }
+}
 
 /// A threat signal shared between mesh nodes.
 ///
@@ -24,8 +79,18 @@ pub struct ThreatSignal {
     pub ttl_secs: u64,
     /// When the signal was created
     pub timestamp: DateTime<Utc>,
-    /// Ed25519 signature (base64) over the canonical JSON of all fields above
+    /// Ed25519 signature (base64) over the canonical JSON of all fields above.
+    /// Kept so a node from before hybrid signatures still reads this signal;
+    /// a node that knows the sender's hybrid key never takes it alone.
     pub signature: String,
+    /// The signature scheme of `hybrid_signature`: [`SIG_ALG_HYBRID_V1`].
+    /// Absent from a node from before hybrid signatures.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sig_alg: String,
+    /// The hybrid envelope (base64): Ed25519 and ML-DSA-87 over the same
+    /// canonical bytes, under the mesh domain.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hybrid_signature: String,
 }
 
 impl ThreatSignal {
@@ -47,9 +112,12 @@ impl ThreatSignal {
             ttl_secs,
             timestamp: Utc::now(),
             signature: String::new(), // placeholder, filled below
+            sig_alg: SIG_ALG_HYBRID_V1.to_string(),
+            hybrid_signature: String::new(),
         };
         let canonical = signal.canonical_bytes();
         signal.signature = identity.sign(&canonical);
+        signal.hybrid_signature = identity.sign_hybrid(&canonical);
         signal
     }
 
@@ -69,10 +137,23 @@ impl ThreatSignal {
         .into_bytes()
     }
 
-    /// Verify the signal's Ed25519 signature.
+    /// Verify the signal's Ed25519 signature alone: all a node can check from
+    /// a peer whose hybrid key it does not have.
     pub fn verify_signature(&self) -> bool {
         let canonical = self.canonical_bytes();
         NodeIdentity::verify(&self.node_id, &canonical, &self.signature)
+    }
+
+    /// Verify the hybrid signature against the sender's hybrid key: the
+    /// declared scheme must be [`SIG_ALG_HYBRID_V1`] and both halves valid.
+    pub fn verify_hybrid(&self, key: &HybridPublicKey) -> Result<(), SignatureError> {
+        verify_hybrid_fields(
+            &self.node_id,
+            &self.sig_alg,
+            &self.hybrid_signature,
+            &self.canonical_bytes(),
+            key,
+        )
     }
 }
 
@@ -102,8 +183,15 @@ pub struct SuppressionSignal {
     pub ttl_secs: u64,
     /// When the signal was created.
     pub timestamp: DateTime<Utc>,
-    /// Ed25519 signature (base64) over the canonical bytes.
+    /// Ed25519 signature (base64) over the canonical bytes, for nodes from
+    /// before hybrid signatures (see [`ThreatSignal::signature`]).
     pub signature: String,
+    /// The signature scheme of `hybrid_signature`: [`SIG_ALG_HYBRID_V1`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sig_alg: String,
+    /// The hybrid envelope (base64) over the canonical bytes.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hybrid_signature: String,
 }
 
 impl SuppressionSignal {
@@ -123,9 +211,12 @@ impl SuppressionSignal {
             ttl_secs,
             timestamp: Utc::now(),
             signature: String::new(),
+            sig_alg: SIG_ALG_HYBRID_V1.to_string(),
+            hybrid_signature: String::new(),
         };
         let canonical = signal.canonical_bytes();
         signal.signature = identity.sign(&canonical);
+        signal.hybrid_signature = identity.sign_hybrid(&canonical);
         signal
     }
 
@@ -144,10 +235,21 @@ impl SuppressionSignal {
         .into_bytes()
     }
 
-    /// Verify the advisory's Ed25519 signature.
+    /// Verify the advisory's Ed25519 signature alone.
     pub fn verify_signature(&self) -> bool {
         let canonical = self.canonical_bytes();
         NodeIdentity::verify(&self.node_id, &canonical, &self.signature)
+    }
+
+    /// Verify the hybrid signature against the sender's hybrid key.
+    pub fn verify_hybrid(&self, key: &HybridPublicKey) -> Result<(), SignatureError> {
+        verify_hybrid_fields(
+            &self.node_id,
+            &self.sig_alg,
+            &self.hybrid_signature,
+            &self.canonical_bytes(),
+            key,
+        )
     }
 
     /// The shape key this advisory is about: `detector|ip`.
@@ -238,6 +340,123 @@ mod tests {
         let json = serde_json::to_string(&signal).unwrap();
         let deserialized: ThreatSignal = serde_json::from_str(&json).unwrap();
         assert!(deserialized.verify_signature());
+    }
+
+    // --- Hybrid signatures ---
+
+    fn hybrid_signal(id: &NodeIdentity) -> ThreatSignal {
+        ThreatSignal::new(
+            id,
+            "1.2.3.4".to_string(),
+            "ssh_bruteforce".to_string(),
+            0.92,
+            b"evidence",
+            3600,
+        )
+    }
+
+    /// Flip one bit of the decoded envelope at `at` and encode it again.
+    fn flip_envelope_bit(b64: &str, at: usize) -> String {
+        use base64::Engine;
+        let e = base64::engine::general_purpose::STANDARD;
+        let mut bytes = e.decode(b64).unwrap();
+        bytes[at] ^= 1;
+        e.encode(bytes)
+    }
+
+    #[test]
+    fn a_new_signal_carries_both_signatures_and_both_verify() {
+        let id = NodeIdentity::generate();
+        let s = hybrid_signal(&id);
+        assert_eq!(s.sig_alg, SIG_ALG_HYBRID_V1);
+        assert_eq!(s.verify_hybrid(&id.hybrid_public_key), Ok(()));
+        // A node from before hybrid signatures still reads it.
+        assert!(s.verify_signature());
+        let back: ThreatSignal = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.verify_hybrid(&id.hybrid_public_key), Ok(()));
+    }
+
+    #[test]
+    fn each_tampered_half_is_refused_by_name() {
+        let id = NodeIdentity::generate();
+        let mut s = hybrid_signal(&id);
+        // Ed25519 half: right after magic(4) version(1) n(1) id(1) len(2).
+        s.hybrid_signature = flip_envelope_bit(&s.hybrid_signature, 9);
+        assert_eq!(
+            s.verify_hybrid(&id.hybrid_public_key),
+            Err(SignatureError::Ed25519HalfInvalid)
+        );
+        let mut s = hybrid_signal(&id);
+        // ML-DSA-87 half: the last bytes of the envelope.
+        let len = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .decode(&s.hybrid_signature)
+                .unwrap()
+                .len()
+        };
+        s.hybrid_signature = flip_envelope_bit(&s.hybrid_signature, len - 50);
+        assert_eq!(
+            s.verify_hybrid(&id.hybrid_public_key),
+            Err(SignatureError::MlDsa87HalfInvalid)
+        );
+    }
+
+    /// The algorithm switch: a signal that declares another scheme or another
+    /// envelope version is refused, never read under a weaker scheme.
+    #[test]
+    fn a_signal_declaring_another_algorithm_or_version_is_refused() {
+        let id = NodeIdentity::generate();
+        for declared in [
+            "",
+            "ed25519",
+            "ed25519+ml-dsa-87/v2",
+            "ml-dsa-87/v2",
+            "ED25519+ML-DSA-87/V1",
+        ] {
+            let mut s = hybrid_signal(&id);
+            s.sig_alg = declared.to_string();
+            assert_eq!(
+                s.verify_hybrid(&id.hybrid_public_key),
+                Err(SignatureError::AlgorithmNotAccepted),
+                "{declared:?}"
+            );
+        }
+        // The envelope's own version byte and algorithm id.
+        for at in [4usize, 6] {
+            let mut s = hybrid_signal(&id);
+            s.hybrid_signature = flip_envelope_bit(&s.hybrid_signature, at);
+            assert_eq!(
+                s.verify_hybrid(&id.hybrid_public_key),
+                Err(SignatureError::AlgorithmNotAccepted),
+                "byte {at}"
+            );
+        }
+        let mut sup =
+            SuppressionSignal::new(&id, "web_scan".to_string(), "8.8.8.8".to_string(), 5, 3600);
+        assert_eq!(sup.verify_hybrid(&id.hybrid_public_key), Ok(()));
+        sup.sig_alg = "ed25519".to_string();
+        assert_eq!(
+            sup.verify_hybrid(&id.hybrid_public_key),
+            Err(SignatureError::AlgorithmNotAccepted)
+        );
+    }
+
+    #[test]
+    fn a_hybrid_signature_is_checked_against_the_senders_own_key() {
+        let alice = NodeIdentity::generate();
+        let bob = NodeIdentity::generate();
+        let s = hybrid_signal(&alice);
+        assert_eq!(
+            s.verify_hybrid(&bob.hybrid_public_key),
+            Err(SignatureError::Invalid)
+        );
+        let mut s = hybrid_signal(&alice);
+        s.hybrid_signature.clear();
+        assert_eq!(
+            s.verify_hybrid(&alice.hybrid_public_key),
+            Err(SignatureError::Invalid)
+        );
     }
 
     // --- SuppressionSignal (spec 062 Phase 6b) ---

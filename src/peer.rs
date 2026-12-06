@@ -32,7 +32,19 @@ pub struct PeerReputation {
     pub last_signal_at: Option<DateTime<Utc>>,
     /// If set, all signals from this peer are ignored until this time.
     pub quarantined_until: Option<DateTime<Utc>>,
+    /// The peer signs with Ed25519 alone (a node from before hybrid
+    /// signatures, or one whose hybrid key this node does not have yet).
+    /// Until it signs with both halves: its weight is the minimum trust
+    /// whatever its score, a confirmed signal does not raise its score, and
+    /// nothing it sends blocks an address on its own.
+    #[serde(default)]
+    pub classical_only: bool,
 }
+
+/// The weight of a peer that signs with Ed25519 alone, and the trust of a
+/// new peer. A signal at this weight scores at most 0.1, under the lowest
+/// threshold (`staging`): it is discarded, never blocks.
+pub const MIN_TRUST: f32 = INITIAL_TRUST;
 
 const INITIAL_TRUST: f32 = 0.1;
 const CONFIRM_BOOST: f32 = 0.05;
@@ -48,6 +60,7 @@ impl PeerReputation {
             trust_score: INITIAL_TRUST,
             last_signal_at: None,
             quarantined_until: None,
+            classical_only: false,
         }
     }
 
@@ -57,10 +70,25 @@ impl PeerReputation {
         self.last_signal_at = Some(Utc::now());
     }
 
-    /// Local incident confirmed this peer's signal — trust increases.
+    /// Local incident confirmed this peer's signal: trust increases, unless
+    /// the peer signs with Ed25519 alone: a classical signal never raises a
+    /// peer's weight.
     pub fn confirm_signal(&mut self) {
         self.signals_confirmed += 1;
+        if self.classical_only {
+            return;
+        }
         self.trust_score = (self.trust_score + CONFIRM_BOOST).min(1.0);
+    }
+
+    /// The trust this peer's messages carry now: its score, or at most
+    /// [`MIN_TRUST`] while it signs with Ed25519 alone.
+    pub fn effective_trust(&self) -> f32 {
+        if self.classical_only {
+            self.trust_score.min(MIN_TRUST)
+        } else {
+            self.trust_score
+        }
     }
 
     /// Signal expired without local confirmation — trust decreases.
@@ -88,7 +116,7 @@ impl PeerReputation {
         if self.is_quarantined() {
             return 0.0;
         }
-        self.trust_score * signal_confidence
+        self.effective_trust() * signal_confidence
     }
 
     /// Confirmation ratio (for diagnostics).
@@ -170,6 +198,28 @@ mod tests {
         let mut rep = PeerReputation::new("abc".to_string());
         rep.trust_score = 0.8;
         assert!((rep.effective_weight(0.9) - 0.72).abs() < 0.001);
+    }
+
+    /// A peer that signs with Ed25519 alone stays at the minimum weight:
+    /// whatever its stored score, and however many of its signals are
+    /// confirmed. Once it signs with both halves, its own score counts again.
+    #[test]
+    fn a_classical_only_peer_stays_at_the_minimum_weight() {
+        let mut rep = PeerReputation::new("old".to_string());
+        rep.trust_score = 0.9;
+        rep.classical_only = true;
+        assert!((rep.effective_weight(1.0) - MIN_TRUST).abs() < 1e-6);
+        for _ in 0..20 {
+            rep.confirm_signal();
+        }
+        assert!((rep.trust_score - 0.9).abs() < 1e-6, "no boost");
+        assert!((rep.effective_weight(1.0) - MIN_TRUST).abs() < 1e-6);
+        assert!(
+            rep.effective_weight(1.0) < 0.3,
+            "under the discard threshold"
+        );
+        rep.classical_only = false;
+        assert!((rep.effective_weight(1.0) - 0.9).abs() < 1e-6);
     }
 
     #[test]
