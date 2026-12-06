@@ -167,6 +167,25 @@ impl NodeIdentity {
     }
 }
 
+/// The prefix of an [`evidence_hash_v2`] value.
+pub const EVIDENCE_HASH_V2_PREFIX: &str = "sha384:";
+
+/// The evidence hash a signal signs, from the CNSA 2.0 suite on: SHA-384,
+/// written `sha384:<96 hex>` so the value names its own algorithm. A node
+/// from before writes 64 hex characters of SHA-256 with no prefix; no node
+/// recomputes the hash of another node's evidence (the evidence never
+/// leaves the host), so both forms are read the same way: as bytes inside
+/// the signed message.
+pub fn evidence_hash_v2(data: &[u8]) -> String {
+    use sha2::Sha384;
+    let mut hasher = Sha384::new();
+    hasher.update(data);
+    format!(
+        "{EVIDENCE_HASH_V2_PREFIX}{}",
+        hex::encode(&hasher.finalize())
+    )
+}
+
 /// SHA-256 hash of arbitrary data, returned as hex string.
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();

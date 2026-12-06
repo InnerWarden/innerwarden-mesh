@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{sha256_hex, NodeIdentity};
+use crate::crypto::{evidence_hash_v2, NodeIdentity};
 use crate::hybrid::HybridPublicKey;
 
 /// The one signature scheme a hybrid mesh message may declare in `sig_alg`:
@@ -73,7 +73,9 @@ pub struct ThreatSignal {
     pub detector: String,
     /// AI confidence from the sending node (0.0-1.0)
     pub confidence: f32,
-    /// SHA-256 hash of the incident evidence (privacy-preserving)
+    /// Hash of the incident evidence (privacy-preserving), inside the
+    /// signed bytes: `sha384:<96 hex>` from the CNSA 2.0 suite on, 64 hex
+    /// of SHA-256 from a node from before (`crypto::evidence_hash_v2`).
     pub evidence_hash: String,
     /// Suggested block duration in seconds
     pub ttl_secs: u64,
@@ -108,7 +110,7 @@ impl ThreatSignal {
             ip,
             detector,
             confidence,
-            evidence_hash: sha256_hex(evidence),
+            evidence_hash: evidence_hash_v2(evidence),
             ttl_secs,
             timestamp: Utc::now(),
             signature: String::new(), // placeholder, filled below
@@ -261,6 +263,31 @@ impl SuppressionSignal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new signal signs a SHA-384 evidence hash that names its algorithm;
+    /// a signal from a node from before (64 hex of SHA-256) still verifies,
+    /// and the hash is inside what is signed.
+    #[test]
+    fn the_evidence_hash_is_sha384_and_the_old_form_still_verifies() {
+        let id = NodeIdentity::generate();
+        let s = ThreatSignal::new(&id, "1.2.3.4".into(), "d".into(), 0.5, b"ev", 60);
+        let hex = s.evidence_hash.strip_prefix("sha384:").expect("versioned");
+        assert_eq!(hex.len(), 96);
+        assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(s.verify_signature());
+        assert!(s.verify_hybrid(&id.hybrid_public_key).is_ok());
+        let mut changed = s.clone();
+        changed.evidence_hash = crate::crypto::evidence_hash_v2(b"other");
+        assert!(!changed.verify_signature());
+
+        let mut old = s.clone();
+        old.evidence_hash = crate::crypto::sha256_hex(b"ev");
+        let canonical = old.canonical_bytes();
+        old.signature = id.sign(&canonical);
+        old.hybrid_signature = id.sign_hybrid(&canonical);
+        assert!(old.verify_signature());
+        assert!(old.verify_hybrid(&id.hybrid_public_key).is_ok());
+    }
 
     #[test]
     fn create_and_verify() {
