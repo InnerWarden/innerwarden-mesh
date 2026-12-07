@@ -254,8 +254,12 @@ impl MeshNode {
                         .entry(resp.node_id.clone())
                         .or_insert_with(|| PeerReputation::new(resp.node_id));
                     rep.classical_only = classical_only;
-                    if rep.signals_sent == 0 {
-                        // Only set initial trust if no history yet
+                    if rep.signals_confirmed == 0 && rep.signals_contradicted == 0 {
+                        // Only set initial trust while nothing has judged the
+                        // peer. A signal that arrived before this ping was
+                        // answered is no history: it was weighed at the
+                        // minimum, and keeping that would leave a configured
+                        // peer at the minimum for good.
                         rep.trust_score = initial_trust;
                     }
                 }
@@ -683,6 +687,64 @@ mod tests {
         let rep = reps.get(&id_a).unwrap();
         assert!(rep.trust_score > 0.9); // was 0.9, confirm adds 0.05
         assert_eq!(rep.signals_confirmed, 1);
+    }
+
+    /// A peer pinned by both keys can send before this node's first ping to
+    /// it is answered (it started first). That signal weighs the minimum;
+    /// the answered ping still gives the peer its configured trust, so its
+    /// next signal blocks. A peer something has judged keeps its score.
+    #[tokio::test]
+    async fn a_signal_before_the_first_ping_does_not_keep_a_pinned_peer_at_the_minimum() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let (addr_a, sha_a, id_a, _ha) = listening(dir_a.path()).await;
+        let key_a =
+            crate::crypto::NodeIdentity::load_or_create(&dir_a.path().join("mesh-identity.key"))
+                .unwrap()
+                .hybrid_public_key_b64();
+
+        let mut node_b = MeshNode::new(
+            loopback_config(vec![pinned(addr_a, &sha_a, &key_a)]),
+            dir_b.path(),
+        )
+        .unwrap();
+        let (addr_b, _hb) = node_b.start_listener().await.unwrap();
+        let sha_b = node_b.listener_cert_sha256().unwrap();
+        let node_a = MeshNode::new(
+            loopback_config(vec![pinned(addr_b, &sha_b, "")]),
+            dir_a.path(),
+        )
+        .unwrap();
+
+        // A sends before B has pinged A: weighed at the minimum, discarded.
+        node_a
+            .broadcast_local_block("9.8.7.6", "c2_callback", 0.92, b"evidence", 3600)
+            .await;
+        assert!(node_b.tick().block_ips.is_empty());
+
+        // B's ping to A is answered: A's configured trust, and A's next
+        // signal blocks.
+        node_b.discover_peers().await;
+        node_a
+            .broadcast_local_block("9.8.7.6", "c2_callback", 0.92, b"evidence", 3600)
+            .await;
+        assert!(node_b
+            .tick()
+            .block_ips
+            .iter()
+            .any(|(ip, _)| ip == "9.8.7.6"));
+
+        // A contradicted peer keeps its lower score through a new ping.
+        let before = {
+            let mut reps = node_b.server_state.reputations.lock().unwrap();
+            let rep = reps.get_mut(&id_a).unwrap();
+            rep.contradict_signal();
+            rep.trust_score
+        };
+        node_b.discover_peers().await;
+        let reps = node_b.server_state.reputations.lock().unwrap();
+        assert_eq!(reps[&id_a].trust_score, before);
+        assert!(before < 0.9);
     }
 
     fn accepts(node: &MeshNode, sender: &str) -> bool {

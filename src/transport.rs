@@ -672,6 +672,14 @@ mod tests {
     use super::*;
     use crate::tls::testing;
 
+    /// A plain HTTP client for the loopback listener. reqwest has no TLS
+    /// provider of its own here (every peer client gets its config from
+    /// `tls`), so the process default is set to the module's first.
+    fn plain_http() -> reqwest::Client {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        reqwest::Client::new()
+    }
+
     fn test_server_state(known: &[&str]) -> Arc<MeshServerState> {
         Arc::new(MeshServerState {
             identity: Arc::new(NodeIdentity::generate()),
@@ -1091,7 +1099,7 @@ mod tests {
         // A character straddling byte 16: a byte slice there panics the handler.
         let mut signal = signal_from(&NodeIdentity::generate(), "5.6.7.8");
         signal.node_id = format!("{}\u{e9}{}", "a".repeat(15), "b".repeat(47));
-        let resp = reqwest::Client::new()
+        let resp = plain_http()
             .post(format!("http://{addr}/mesh/signal"))
             .json(&signal)
             .send()
@@ -1161,7 +1169,7 @@ mod tests {
             .await
             .unwrap();
 
-        let http = reqwest::Client::new();
+        let http = plain_http();
         let resp = http
             .post(format!("http://{addr}/mesh/signal"))
             .json(&ThreatSignal::new(
@@ -1227,12 +1235,7 @@ mod tests {
         );
 
         let url = format!("http://{addr}/mesh/signal");
-        let resp = reqwest::Client::new()
-            .post(&url)
-            .json(&signal)
-            .send()
-            .await
-            .unwrap();
+        let resp = plain_http().post(&url).json(&signal).send().await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
@@ -1286,12 +1289,7 @@ mod tests {
             3600,
         );
         let url = format!("http://{addr}/mesh/suppression");
-        let resp = reqwest::Client::new()
-            .post(&url)
-            .json(&sig)
-            .send()
-            .await
-            .unwrap();
+        let resp = plain_http().post(&url).json(&sig).send().await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["action"], "low_trust_ignored");
@@ -1339,12 +1337,7 @@ mod tests {
         );
         sig.dismissals = 999_999; // tamper after signing
         let url = format!("http://{addr}/mesh/suppression");
-        let resp = reqwest::Client::new()
-            .post(&url)
-            .json(&sig)
-            .send()
-            .await
-            .unwrap();
+        let resp = plain_http().post(&url).json(&sig).send().await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
@@ -1396,7 +1389,7 @@ mod tests {
         path: &str,
         body: &impl serde::Serialize,
     ) -> (StatusCode, serde_json::Value) {
-        let resp = reqwest::Client::new()
+        let resp = plain_http()
             .post(format!("http://{addr}{path}"))
             .json(body)
             .send()
