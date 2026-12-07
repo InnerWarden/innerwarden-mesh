@@ -160,14 +160,17 @@ fn lab_node_child() {
         let mut node = MeshNode::new(config, &dir).unwrap();
         let (_addr, _listener) = node.start_listener().await.unwrap();
 
-        // Discover the peer (it may still be starting).
+        // Discover the peer (it may still be starting). A pinned hybrid key
+        // makes the peer hybrid before any ping; only an answered ping
+        // gives it `initial_trust` (until then its signals weigh the
+        // minimum and are discarded), so wait for that too.
         let deadline = Instant::now() + Duration::from_secs(40);
         loop {
             node.discover_peers().await;
             let summaries = node.peer_summaries();
             if summaries
                 .iter()
-                .all(|p| !p.node_id.is_empty() && !p.classical_only)
+                .all(|p| !p.node_id.is_empty() && !p.classical_only && p.trust_score > 0.5)
             {
                 break;
             }

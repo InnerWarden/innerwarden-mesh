@@ -1,11 +1,8 @@
 use std::path::Path;
 
+use crate::module::ed25519::{Signer, SigningKey, Verifier, VerifyingKey};
 use anyhow::{Context, Result};
 use base64::Engine;
-use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
-use rand_core::OsRng;
-use rand_core::RngCore;
-use sha2::{Digest, Sha256};
 
 use crate::hybrid::{HybridPublicKey, HybridSignature, HybridSigningKey};
 
@@ -32,8 +29,8 @@ impl NodeIdentity {
     pub fn generate() -> Self {
         let mut ed = [0u8; 32];
         let mut ml = [0u8; 32];
-        OsRng.fill_bytes(&mut ed);
-        OsRng.fill_bytes(&mut ml);
+        crate::module::random(&mut ed);
+        crate::module::random(&mut ml);
         Self::from_seeds(&ed, &ml)
     }
 
@@ -162,16 +159,30 @@ impl NodeIdentity {
             Ok(a) => a,
             Err(_) => return false,
         };
-        let signature = ed25519_dalek::Signature::from_bytes(&sig_array);
+        let signature = crate::module::ed25519::Signature::from_bytes(&sig_array);
         verifying_key.verify(message, &signature).is_ok()
     }
 }
 
+/// The prefix of an [`evidence_hash_v2`] value.
+pub const EVIDENCE_HASH_V2_PREFIX: &str = "sha384:";
+
+/// The evidence hash a signal signs, from the CNSA 2.0 suite on: SHA-384,
+/// written `sha384:<96 hex>` so the value names its own algorithm. A node
+/// from before writes 64 hex characters of SHA-256 with no prefix; no node
+/// recomputes the hash of another node's evidence (the evidence never
+/// leaves the host), so both forms are read the same way: as bytes inside
+/// the signed message.
+pub fn evidence_hash_v2(data: &[u8]) -> String {
+    format!(
+        "{EVIDENCE_HASH_V2_PREFIX}{}",
+        hex::encode(&crate::module::sha384(data))
+    )
+}
+
 /// SHA-256 hash of arbitrary data, returned as hex string.
 pub fn sha256_hex(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hex::encode(&hasher.finalize())
+    hex::encode(&crate::module::sha256(data))
 }
 
 /// Minimal hex encode/decode (avoids adding `hex` crate dependency).
@@ -201,7 +212,7 @@ fn load_or_create_seed(path: &Path, what: &str) -> Result<[u8; 32]> {
             .map_err(|_| anyhow::anyhow!("{what} file must be 32 bytes"));
     }
     let mut seed = [0u8; 32];
-    OsRng.fill_bytes(&mut seed);
+    crate::module::random(&mut seed);
     write_private(path, &seed).with_context(|| format!("writing {what}"))?;
     Ok(seed)
 }

@@ -24,9 +24,13 @@
 //!   is accepted with fewer than both halves.
 //!
 //! The ML-DSA-87 half is FIPS 204 `ML-DSA.Sign` with an empty context, over
-//! the same bytes the Ed25519 half signs. Signing is deterministic.
+//! the same bytes the Ed25519 half signs. Both halves are made and checked
+//! by AWS-LC (`crate::module`). The Ed25519 half is deterministic; the
+//! ML-DSA-87 half is hedged (the FIPS 204 default: fresh randomness from
+//! the module's DRBG in each signature), so two signatures of one message
+//! differ and both verify. Nothing compares signature bytes.
 
-use ml_dsa::{Keypair as _, MlDsa87};
+use crate::module::{ed25519, ml_dsa_87};
 
 /// The domain every mesh message is signed under.
 pub const DOMAIN: &str = "iw-mesh-v1";
@@ -202,8 +206,8 @@ impl HybridSignature {
 /// A hybrid public key: one Ed25519 key and one ML-DSA-87 key.
 #[derive(Clone)]
 pub struct HybridPublicKey {
-    ed25519: ed25519_dalek::VerifyingKey,
-    ml_dsa_87: Box<ml_dsa::VerifyingKey<MlDsa87>>,
+    ed25519: ed25519::VerifyingKey,
+    ml_dsa_87: ml_dsa_87::VerifyingKey,
 }
 
 impl std::fmt::Debug for HybridPublicKey {
@@ -228,16 +232,16 @@ impl HybridPublicKey {
         ed25519: &[u8; ED25519_PUBLIC_KEY_LEN],
         ml_dsa_87: &[u8],
     ) -> Result<Self, Error> {
-        let ed = ed25519_dalek::VerifyingKey::from_bytes(ed25519)
+        let ed = ed25519::VerifyingKey::from_bytes(ed25519)
             .map_err(|_| Error::Malformed("Ed25519 public key"))?;
         if ed.is_weak() {
             return Err(Error::Malformed("Ed25519 public key of small order"));
         }
-        let enc = ml_dsa::EncodedVerifyingKey::<MlDsa87>::try_from(ml_dsa_87)
+        let ml = ml_dsa_87::VerifyingKey::from_bytes(ml_dsa_87)
             .map_err(|_| Error::Malformed("ML-DSA-87 public key length"))?;
         Ok(Self {
             ed25519: ed,
-            ml_dsa_87: Box::new(ml_dsa::VerifyingKey::<MlDsa87>::decode(&enc)),
+            ml_dsa_87: ml,
         })
     }
 
@@ -252,7 +256,7 @@ impl HybridPublicKey {
         out.extend_from_slice(PUBLIC_KEY_MAGIC);
         out.push(VERSION_HYBRID);
         out.extend_from_slice(&self.ed25519_bytes());
-        out.extend_from_slice(&self.ml_dsa_87.encode());
+        out.extend_from_slice(self.ml_dsa_87.as_bytes());
         out
     }
 
@@ -280,33 +284,28 @@ impl HybridPublicKey {
         let tbs = signed_bytes_for(signature.version, message);
         let half = signature.ed25519.as_ref().ok_or(Error::Ed25519Invalid)?;
         self.ed25519
-            .verify_strict(&tbs, &ed25519_dalek::Signature::from_bytes(half))
+            .verify_strict(&tbs, &ed25519::Signature::from_bytes(half))
             .map_err(|_| Error::Ed25519Invalid)?;
-        let sig = ml_dsa::Signature::<MlDsa87>::try_from(signature.ml_dsa_87.as_slice())
-            .map_err(|_| Error::MlDsa87Invalid)?;
-        if self.ml_dsa_87.verify_with_context(&tbs, &[], &sig) {
-            Ok(())
-        } else {
-            Err(Error::MlDsa87Invalid)
-        }
+        self.ml_dsa_87
+            .verify(&tbs, &signature.ml_dsa_87)
+            .map_err(|_| Error::MlDsa87Invalid)
     }
 }
 
-/// A hybrid signing key. Holds secret material, zeroized on drop by the two
-/// underlying crates. Never Debug, never serialized.
+/// A hybrid signing key. Holds secret material (the Ed25519 seed zeroized on
+/// drop, the ML-DSA-87 key freed by AWS-LC). Never Debug, never serialized.
 pub struct HybridSigningKey {
-    ed25519: ed25519_dalek::SigningKey,
-    ml_dsa_87: Box<ml_dsa::SigningKey<MlDsa87>>,
+    ed25519: ed25519::SigningKey,
+    ml_dsa_87: ml_dsa_87::SigningKey,
 }
 
 impl HybridSigningKey {
     /// Derive both keys from their 32-byte seeds (RFC 8032 secret key; FIPS
     /// 204 `ML-DSA.KeyGen_internal` seed xi).
     pub fn from_seeds(ed25519_seed: &[u8; 32], ml_dsa_87_seed: &[u8; 32]) -> Self {
-        let seed = ml_dsa::Seed::from(*ml_dsa_87_seed);
         Self {
-            ed25519: ed25519_dalek::SigningKey::from_bytes(ed25519_seed),
-            ml_dsa_87: Box::new(ml_dsa::SigningKey::<MlDsa87>::from_seed(&seed)),
+            ed25519: ed25519::SigningKey::from_bytes(ed25519_seed),
+            ml_dsa_87: ml_dsa_87::SigningKey::from_seed(ml_dsa_87_seed),
         }
     }
 
@@ -314,19 +313,22 @@ impl HybridSigningKey {
     pub fn public_key(&self) -> HybridPublicKey {
         HybridPublicKey {
             ed25519: self.ed25519.verifying_key(),
-            ml_dsa_87: Box::new(self.ml_dsa_87.verifying_key()),
+            ml_dsa_87: self.ml_dsa_87.verifying_key(),
         }
     }
 
     /// Sign `message` as a mesh message with both keys (v1).
     pub fn sign(&self, message: &[u8]) -> HybridSignature {
         let tbs = signed_bytes(message);
-        let ed = ed25519_dalek::Signer::sign(&self.ed25519, &tbs).to_bytes();
-        let ml: ml_dsa::Signature<MlDsa87> = ml_dsa::Signer::sign(&*self.ml_dsa_87, &tbs);
+        let ed = ed25519::Signer::sign(&self.ed25519, &tbs).to_bytes();
+        let ml = self
+            .ml_dsa_87
+            .sign(&tbs)
+            .expect("the FIPS module's ML-DSA-87 signing failed");
         HybridSignature {
             version: VERSION_HYBRID,
             ed25519: Some(ed),
-            ml_dsa_87: ml.encode().to_vec(),
+            ml_dsa_87: ml,
         }
     }
 }
@@ -348,6 +350,42 @@ mod tests {
         let pk = HybridPublicKey::from_bytes(&k.public_key().to_bytes()).unwrap();
         assert_eq!(pk.verify(b"m", &back), Ok(()));
         assert_eq!(pk.verify(b"n", &back), Err(Error::Ed25519Invalid));
+    }
+
+    /// A signature made the way nodes signed before the FIPS module
+    /// (ed25519-dalek, and the deterministic `ml-dsa` crate) verifies here,
+    /// and one made here verifies with those libraries: old and new nodes
+    /// read each other.
+    #[test]
+    fn signatures_cross_verify_with_the_libraries_of_before() {
+        use ml_dsa::{Keypair as _, MlDsa87};
+        let (ed_seed, ml_seed) = ([7u8; 32], [9u8; 32]);
+        let tbs = signed_bytes(b"m");
+        let old_ed = ed25519_dalek::SigningKey::from_bytes(&ed_seed);
+        let old_ml = ml_dsa::SigningKey::<MlDsa87>::from_seed(&ml_dsa::Seed::from(ml_seed));
+        let old_sig = HybridSignature {
+            version: VERSION_HYBRID,
+            ed25519: Some(ed25519_dalek::Signer::sign(&old_ed, &tbs).to_bytes()),
+            ml_dsa_87: ml_dsa::Signer::sign(&old_ml, &tbs).encode().to_vec(),
+        };
+        let new = HybridSigningKey::from_seeds(&ed_seed, &ml_seed);
+        let old_pk = HybridPublicKey::from_parts(
+            &old_ed.verifying_key().to_bytes(),
+            &old_ml.verifying_key().encode(),
+        )
+        .unwrap();
+        assert_eq!(new.public_key(), old_pk, "the same seeds, the same keys");
+        assert_eq!(new.public_key().verify(b"m", &old_sig), Ok(()));
+
+        let fresh = new.sign(b"m");
+        let ed = ed25519_dalek::Signature::from_bytes(&fresh.ed25519.unwrap());
+        assert!(old_ed.verifying_key().verify_strict(&tbs, &ed).is_ok());
+        let ml = ml_dsa::Signature::<MlDsa87>::try_from(fresh.ml_dsa_87.as_slice()).unwrap();
+        assert!(old_ml.verifying_key().verify_with_context(&tbs, &[], &ml));
+        // Hedged: a second signature of the same message differs, and verifies.
+        let again = new.sign(b"m");
+        assert_ne!(again.ml_dsa_87, fresh.ml_dsa_87);
+        assert_eq!(new.public_key().verify(b"m", &again), Ok(()));
     }
 
     #[test]
@@ -372,11 +410,11 @@ mod tests {
     fn a_version_2_envelope_is_refused_even_with_a_valid_half() {
         let k = key();
         let tbs = signed_bytes_for(VERSION_ML_DSA_87_ONLY, b"m");
-        let ml: ml_dsa::Signature<MlDsa87> = ml_dsa::Signer::sign(&*k.ml_dsa_87, &tbs);
+        let ml = k.ml_dsa_87.sign(&tbs).unwrap();
         let v2 = HybridSignature {
             version: VERSION_ML_DSA_87_ONLY,
             ed25519: None,
-            ml_dsa_87: ml.encode().to_vec(),
+            ml_dsa_87: ml,
         };
         let parsed = HybridSignature::from_bytes(&v2.to_bytes()).unwrap();
         assert_eq!(

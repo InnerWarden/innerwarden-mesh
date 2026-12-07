@@ -15,7 +15,7 @@ Used as a dependency by the agent (`crates/agent/Cargo.toml`). Also has a standa
 5. If local sensor confirms the IP is bad → trust increases (+0.05)
 6. If signal expires unconfirmed → trust decreases (-0.15, 3:1 asymmetry)
 
-## Source (11 modules)
+## Source (12 modules)
 
 | File | Purpose |
 |------|---------|
@@ -25,6 +25,7 @@ Used as a dependency by the agent (`crates/agent/Cargo.toml`). Also has a standa
 | validation.rs | RFC1918 rejection, rate limiter, quarantine |
 | peer.rs | PeerReputation: tit-for-tat trust evolution |
 | crypto.rs | NodeIdentity: Ed25519 + ML-DSA-87 seeds (`mesh-identity.key`, `mesh-identity-mldsa87.key`), sign/verify |
+| module/ | The one cryptographic module: AWS-LC through aws-lc-rs, in FIPS mode on Linux (certificate #5596 line). Ed25519, ML-DSA-87 (hedged), SHA-256/384, random bytes, the rustls provider. Mesh TLS is refused out of FIPS mode on Linux |
 | hybrid.rs | The InnerWarden hybrid signature format (same bytes as the agent's `common::hybrid_sig`), domain `iw-mesh-v1` |
 | signal.rs | ThreatSignal struct + canonical serialization |
 | config.rs | MeshConfig TOML deserialization |
