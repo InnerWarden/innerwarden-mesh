@@ -35,7 +35,6 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use sha2::{Digest, Sha256};
 
 use crate::config::PeerEntry;
 
@@ -44,10 +43,12 @@ pub const GENERATED_CERT_FILE: &str = "mesh-tls-cert.pem";
 /// Its private key (mode 0600).
 pub const GENERATED_KEY_FILE: &str = "mesh-tls-key.pem";
 
-/// The crypto every mesh TLS config is built with. Named, never the process
-/// default: a host process may have none installed, or another one.
-fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+/// The crypto every mesh TLS config is built with: AWS-LC, in FIPS mode on
+/// Linux (`crate::module::tls_provider`). Named, never the process default:
+/// a host process may have none installed, or another one. A Linux build
+/// out of FIPS mode gets no mesh TLS at all, never a quiet fallback.
+fn provider() -> Result<Arc<CryptoProvider>> {
+    Ok(crate::module::tls_provider()?)
 }
 
 /// PURE. A SHA-256 digest as written in a config: 64 hex digits, any case,
@@ -75,7 +76,7 @@ pub fn format_sha256(digest: &[u8; 32]) -> String {
 
 /// The SHA-256 of a certificate's DER bytes.
 pub fn cert_sha256(der: &[u8]) -> [u8; 32] {
-    Sha256::digest(der).into()
+    crate::module::sha256(der)
 }
 
 /// The SHA-256 of the first certificate of a PEM file: the value a peer pins.
@@ -192,7 +193,7 @@ pub fn peer_client(entry: &PeerEntry, timeout: std::time::Duration) -> Result<re
         .as_deref()
         .map(str::trim)
         .filter(|path| !path.is_empty());
-    let provider = provider();
+    let provider = provider()?;
     let chain = ca.map(|path| ca_verifier(path, &provider)).transpose()?;
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
@@ -312,7 +313,7 @@ fn server_config_from(
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<Arc<rustls::ServerConfig>> {
-    let config = rustls::ServerConfig::builder_with_provider(provider())
+    let config = rustls::ServerConfig::builder_with_provider(provider()?)
         .with_safe_default_protocol_versions()
         .context("TLS protocol versions")?
         .with_no_client_auth()
@@ -364,7 +365,7 @@ pub(crate) mod testing {
     /// A raw TLS client config that accepts exactly the certificate `sha256`,
     /// for tests that speak to the listener byte by byte.
     pub fn pinned_client(sha256: [u8; 32]) -> Arc<rustls::ClientConfig> {
-        let provider = provider();
+        let provider = provider().unwrap();
         Arc::new(
             rustls::ClientConfig::builder_with_provider(provider.clone())
                 .with_safe_default_protocol_versions()
